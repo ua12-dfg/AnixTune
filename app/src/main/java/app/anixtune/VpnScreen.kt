@@ -7,6 +7,9 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -23,8 +26,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import org.json.JSONObject
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.InetSocketAddress
+import java.net.Socket
+import android.os.SystemClock
 import javax.net.ssl.SSLException
 
 @Composable
@@ -42,6 +49,13 @@ internal fun VpnScreen() {
     var importing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
+    var servers by remember { mutableStateOf<List<VpnServer>?>(null) }
+    var showServers by remember { mutableStateOf(false) }
+    var preferred by remember { mutableStateOf(prefs.getString("preferredServer", null)) }
+    var reconnect by remember { mutableStateOf(prefs.getBoolean("reconnectOnNetworkChange", true)) }
+    var favorites by remember { mutableStateOf(prefs.getStringSet("favoriteServers", emptySet()).orEmpty().toSet()) }
+    val latency = remember { mutableStateMapOf<String, String>() }
+    var probe by remember { mutableStateOf<String?>(null) }
     var showSubscription by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     val start = {
@@ -50,6 +64,12 @@ internal fun VpnScreen() {
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK) start()
+    }
+    LaunchedEffect(config) {
+        val saved = withContext(Dispatchers.IO) {
+            runCatching { vpnServers(JSONObject(config.bufferedReader().use { it.readProfileText() })) }.getOrNull()
+        }
+        if (servers == null) servers = saved
     }
 
     fun importProfile(url: String?, read: () -> Pair<String, String>) {
@@ -63,19 +83,25 @@ internal fun VpnScreen() {
                     val (raw, displayName) = read()
                     val imported = parseVpnProfile(raw, allowSubscription = url != null)
                     ensureActive()
-                    try {
+                    val saved = try {
                         saveVpnProfile(context, imported)
+                    } catch (failure: VpnImportFailure) {
+                        throw failure
                     } catch (_: Exception) {
                         throw VpnImportFailure("sing-box не смог сохранить профиль. Проверь параметры конфигурации.")
                     }
                     prefs.edit().putString("profile", displayName).putString("subscription", url.orEmpty()).apply()
-                    displayName to imported
+                    displayName to saved
                 }
                 fileName = name
+                if (remote != url.orEmpty() || parsed.serverList.none { it.tag == preferred }) {
+                    preferred = null
+                    prefs.edit().remove("preferredServer").apply()
+                }
                 remote = url.orEmpty()
-                status = if (parsed.servers > 0) {
-                    "Серверов: ${parsed.servers}" + if (parsed.skipped > 0) " · пропущено: ${parsed.skipped}" else ""
-                } else "Профиль обновлён."
+                latency.clear()
+                servers = parsed.serverList
+                status = if (parsed.skipped > 0) "Пропущено несовместимых записей: ${parsed.skipped}" else null
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
@@ -160,6 +186,13 @@ internal fun VpnScreen() {
                 }, label = { Text(option.label) })
         }
     }
+    DetailRow("Переподключение", "При смене Wi-Fi или мобильной сети", Icons.Rounded.Sync, Lavender,
+        trailing = {
+            Switch(checked = reconnect, onCheckedChange = {
+                reconnect = it
+                prefs.edit().putBoolean("reconnectOnNetworkChange", it).apply()
+            })
+        })
     DetailRow("HTTPS-подписка", if (remote.isBlank()) "Вставить ссылку" else fileName, Icons.Rounded.Link, Lavender,
         trailing = {
             if (remote.isNotBlank()) {
@@ -171,12 +204,88 @@ internal fun VpnScreen() {
         onClick = if (canEdit) ({ draft = remote; showSubscription = true }) else null)
     DetailRow("Импорт JSON", "Файл конфигурации sing-box", Icons.Rounded.Description, Lavender,
         onClick = if (canEdit) ({ picker.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }) else null)
+    servers?.let { available ->
+        if (available.isEmpty()) {
+            Text("Профиль сохранён без удалённых серверов.", color = Muted)
+        } else {
+            DetailRow("Серверов: ${available.size}",
+                available.firstOrNull { it.tag == preferred }?.name ?: "По настройкам профиля",
+                Icons.Rounded.Dns, Lavender,
+                onClick = { showServers = true })
+        }
+    }
     if (importing) LinearProgressIndicator(Modifier.fillMaxWidth())
     status?.let { Text(it, color = Muted) }
     val message = error ?: if (state == TunnelState.Failed) {
         "Не удалось запустить VPN. Проверь профиль и доступность сети."
     } else null
     message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    if (showServers) AlertDialog(
+        onDismissRequest = { showServers = false },
+        title = { Text("Серверы VPN") },
+        text = {
+            var filter by remember { mutableStateOf("") }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(filter, { filter = it }, label = { Text("Найти сервер") }, singleLine = true)
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 370.dp)) {
+                    if (filter.isBlank()) item {
+                        ListItem(
+                            modifier = Modifier.clickable(enabled = canEdit) {
+                                preferred = null
+                                prefs.edit().remove("preferredServer").apply()
+                            },
+                            headlineContent = { Text("По настройкам профиля") },
+                            leadingContent = { Icon(if (preferred == null) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked, null) },
+                        )
+                    }
+                    items(servers.orEmpty().filter { it.name.contains(filter, ignoreCase = true) }
+                        .sortedByDescending { it.favoriteKey in favorites }) { server ->
+                        val key = server.favoriteKey
+                        val starred = key in favorites
+                        ListItem(
+                            modifier = Modifier.clickable(enabled = canEdit && server.tag.isNotBlank()) {
+                                preferred = server.tag
+                                prefs.edit().putString("preferredServer", server.tag).apply()
+                            },
+                            headlineContent = { Text(server.name) },
+                            supportingContent = { Text(listOfNotNull(server.protocol, latency[key]).joinToString(" · ")) },
+                            leadingContent = {
+                                Icon(if (server.tag == preferred) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked, null)
+                            },
+                            trailingContent = {
+                                Row {
+                                    if (server.canProbe) IconButton(enabled = canEdit && probe == null, onClick = {
+                                        probe = key
+                                        latency[key] = "Проверка TCP…"
+                                        scope.launch {
+                                            try {
+                                                latency[key] = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        val address = InetSocketAddress(server.host, server.port)
+                                                        val start = SystemClock.elapsedRealtime()
+                                                        Socket().use { it.connect(address, 2500) }
+                                                        "TCP ${SystemClock.elapsedRealtime() - start} мс"
+                                                    }.getOrDefault("TCP недоступен")
+                                                }
+                                            } finally { probe = null }
+                                        }
+                                    }) { Icon(Icons.Rounded.Speed, "Проверить задержку TCP") }
+                                    IconButton(onClick = {
+                                        favorites = if (starred) favorites - key else favorites + key
+                                        prefs.edit().putStringSet("favoriteServers", favorites).apply()
+                                    }) {
+                                        Icon(if (starred) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                            if (starred) "Убрать сервер из избранного" else "Сервер в избранное")
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { showServers = false }) { Text("Закрыть") } },
+    )
     if (showSubscription) {
         AlertDialog(
             onDismissRequest = { showSubscription = false },
@@ -197,3 +306,5 @@ internal fun VpnScreen() {
         )
     }
 }
+
+private val VpnServer.favoriteKey get() = "$protocol|$host|$port|$name"

@@ -11,8 +11,8 @@ android {
         applicationId = "app.anixtune"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.6.6"
+        versionCode = 18
+        versionName = "0.7.0"
     }
 
     buildFeatures {
@@ -36,6 +36,7 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:1.8.0")
     implementation("androidx.media3:media3-ui:1.8.0")
     implementation("org.jsoup:jsoup:1.18.3")
+    implementation("org.yaml:snakeyaml:2.7")
     implementation(files("libs/libbox.aar"))
     implementation(project(":archive-core"))
     implementation(project(":morideobfuscator"))

@@ -3,6 +3,7 @@ package app.anixtune
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONObject
 import java.time.LocalDate
 import java.time.ZoneId
 
@@ -12,6 +13,25 @@ class AnimeRecommendationsTest {
     private val related = release(3, "Фэнтези", audience = 5)
     private val popular = release(4, "Комедия", audience = 7_000, year = "2021")
     private val recent = release(5, "Драма", audience = 30, year = "2026")
+
+    @Test
+    fun scheduleStartsTodayAndShowsOnlyWatchlistedTitles() {
+        val response = JSONObject("""{
+            "monday":[{"id":2,"title_ru":"Понедельник"}],
+            "friday":[{"id":3,"title_ru":"Пятница"},{"id":9,"title_ru":"Другой тайтл"}]
+        }""")
+        val days = scheduledAnime(response, setOf(2L, 3L), LocalDate.of(2026, 12, 11))
+        assertEquals(listOf(LocalDate.of(2026, 12, 11), LocalDate.of(2026, 12, 14)), days.map { it.date })
+        assertEquals(listOf(3L, 2L), days.flatMap { it.releases }.map { it.id })
+    }
+
+    @Test
+    fun playsFirstAvailableUnwatchedEpisodeInEpisodeOrder() {
+        val episodes = listOf(EpisodeOption(3, "3", url = "https://example.com/three"),
+            EpisodeOption(1, "1", url = "https://example.com/one"), EpisodeOption(2, "2"))
+        assertEquals(3L, firstUnwatched(episodes, setOf(1))?.id)
+        assertEquals(null, firstUnwatched(episodes, setOf(1, 3)))
+    }
 
     @Test
     fun coldStartUsesPopularity() {

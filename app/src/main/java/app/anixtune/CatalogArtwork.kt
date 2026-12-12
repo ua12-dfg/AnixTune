@@ -13,12 +13,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -31,23 +33,38 @@ private val artworkCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
 }
 
 @Composable
-internal fun CatalogArtwork(url: String, icon: ImageVector, tint: Color, modifier: Modifier) {
-    val bitmap by produceState<Bitmap?>(null, url) {
-        value = artworkCache.get(url)
-        if (value == null && url.isNotBlank()) {
-            value = withContext(Dispatchers.IO) { loadArtwork(url) }
+internal fun CatalogArtwork(
+    url: String, icon: ImageVector, tint: Color, modifier: Modifier,
+    placeholderSize: Dp = 24.dp, large: Boolean = false,
+) {
+    val artworkUrl = remember(url, large) { if (large) largeArtworkUrl(url) else url }
+    val bitmap by produceState<Bitmap?>(null, artworkUrl, url) {
+        val cached = artworkCache.get(artworkUrl)
+        value = cached ?: artworkCache.get(url)
+        if (cached == null && artworkUrl.isNotBlank()) {
+            value = withContext(Dispatchers.IO) {
+                loadArtwork(artworkUrl) ?: if (artworkUrl != url) artworkCache.get(url) ?: loadArtwork(url) else null
+            }
         }
     }
     Surface(modifier, shape = RoundedCornerShape(14.dp), color = tint.copy(alpha = .14f)) {
         val image = bitmap
         if (image == null) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(icon, null, tint = tint, modifier = Modifier.size(24.dp))
+                Icon(icon, null, tint = tint, modifier = Modifier.size(placeholderSize))
             }
         } else {
             Image(image.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
     }
+}
+
+private val artworkDimensions = Regex("=w\\d+-h\\d+(?=[-?#]|$)")
+
+private fun largeArtworkUrl(url: String): String {
+    val host = runCatching { URI(url).host }.getOrNull().orEmpty()
+    if (!host.endsWith(".googleusercontent.com") && !host.endsWith(".ggpht.com")) return url
+    return artworkDimensions.replaceFirst(url, "=w600-h600")
 }
 
 private fun loadArtwork(url: String): Bitmap? = runCatching {

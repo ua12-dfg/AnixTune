@@ -118,15 +118,30 @@ private suspend fun searchAnixart(query: String, byGenre: Boolean) = withContext
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
+internal class AnimeTabState {
+    var savedEpisodeCounts = emptyMap<Long, Int>()
+    var savedEpisodeCheckedAt = 0L
+    val feed = mutableStateOf(AnimeFeed())
+    val searched = mutableStateOf(false)
+    val results = mutableStateOf(emptyList<AnimeRelease>())
+    val searchCaption = mutableStateOf("")
+    val genreSearch = mutableStateOf(false)
+    val status = mutableStateOf<String?>(null)
+    var cacheLoaded = false
+    var catalogFilter: List<Any>? = null
+}
+
 @Composable
-internal fun AnimeScreen() {
+internal fun AnimeScreen(tab: AnimeTabState) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("anime", 0) }
+    val watched = remember(prefs) { AnimeWatched(prefs) }
+    var watchedRevision by remember { mutableIntStateOf(0) }
     val cache = remember(context) { AnimeFeedCache(context) }
     var query by rememberSaveable { mutableStateOf("") }
-    var searched by remember { mutableStateOf(false) }
-    var results by remember { mutableStateOf(emptyList<AnimeRelease>()) }
+    var searched by tab.searched
+    var results by tab.results
     var saved by remember {
         mutableStateOf(runCatching { JSONArray(prefs.getString("watchlist", "[]")).releases() }
             .getOrDefault(emptyList()))
@@ -135,6 +150,7 @@ internal fun AnimeScreen() {
     var commenting by remember { mutableStateOf<AnimeRelease?>(null) }
     var collectionSource by remember { mutableStateOf<Long?>(null) }
     var showCollections by remember { mutableStateOf(false) }
+    var showCalendar by remember { mutableStateOf(false) }
     var randomBusy by remember { mutableStateOf(false) }
     var randomFailed by remember { mutableStateOf(false) }
     var showDiscussing by rememberSaveable { mutableStateOf(false) }
@@ -155,13 +171,17 @@ internal fun AnimeScreen() {
         }.getOrDefault(listOfNotNull(lastWatched?.releaseId)))
     }
     var showSaved by rememberSaveable { mutableStateOf(false) }
+    var onlyUnwatched by rememberSaveable { mutableStateOf(false) }
+    var savedRefresh by remember { mutableIntStateOf(0) }
+    var savedRefreshing by remember { mutableStateOf(false) }
+    var episodeCounts by remember { mutableStateOf(tab.savedEpisodeCounts) }
     var loading by remember { mutableStateOf(false) }
     var searchJob by remember { mutableStateOf<Job?>(null) }
-    var searchCaption by remember { mutableStateOf("") }
-    var genreSearch by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf<String?>(null) }
+    var searchCaption by tab.searchCaption
+    var genreSearch by tab.genreSearch
+    var status by tab.status
     var order by rememberSaveable { mutableStateOf(RecommendationOrder.Personal) }
-    var feed by remember { mutableStateOf(cache.load()) }
+    var feed by tab.feed
     var feedBusy by remember { mutableStateOf(false) }
     var feedFailed by remember { mutableStateOf(false) }
     var refresh by remember { mutableIntStateOf(0) }
@@ -169,14 +189,37 @@ internal fun AnimeScreen() {
     val savedIds = saved.asReversed().map { it.id }
     val seedIds = (watchHistory.take(2) + savedIds.take(1) + watchHistory + savedIds).distinct().take(3)
 
+    LaunchedEffect(showSaved, savedRefresh) {
+        if (!showSaved || saved.isEmpty()) return@LaunchedEffect
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (savedRefresh == 0 && tab.savedEpisodeCheckedAt != 0L && now - tab.savedEpisodeCheckedAt < 600_000L)
+            return@LaunchedEffect
+        savedRefreshing = true
+        try {
+            episodeCounts = withContext(Dispatchers.IO) { scheduledEpisodeCounts(requestAnixart("/schedule")) }
+            tab.savedEpisodeCounts = episodeCounts
+            tab.savedEpisodeCheckedAt = android.os.SystemClock.elapsedRealtime()
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            // Locally saved episode counts remain available.
+        } finally {
+            savedRefreshing = false
+        }
+    }
+
     LaunchedEffect(seedIds, refresh) {
+        if (!tab.cacheLoaded) {
+            feed = withContext(Dispatchers.IO) { cache.load() }
+            tab.cacheLoaded = true
+        }
         if (refresh == 0 && feed.isFresh(seedIds)) return@LaunchedEffect
         feedBusy = true
         feedFailed = false
         try {
             val loaded = loadAnimeFeed(seedIds, feed)
             feed = loaded
-            cache.save(loaded)
+            withContext(Dispatchers.IO) { cache.save(loaded) }
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
@@ -250,13 +293,20 @@ internal fun AnimeScreen() {
     val featured = recommendations.firstOrNull()?.takeIf {
         inFeed && !showDiscussing && order == RecommendationOrder.Personal && !listLayout
     }
+    val savedUnwatched = if (showSaved) remember(saved, episodeCounts, watchedRevision) {
+        saved.associate { release ->
+            val released = episodeCounts[release.id] ?: release.episodes
+            release.id to (released - watched.ids(release.id).count { it in 1L..released.toLong() }).coerceAtLeast(0)
+        }
+    } else emptyMap()
     val shown = when {
-        showSaved -> saved.asReversed().map { AnimeRecommendation(it, "") }
+        showSaved -> saved.asReversed().filter { !onlyUnwatched || savedUnwatched.getValue(it.id) > 0 }
+            .map { AnimeRecommendation(it, "") }
         searched -> results.map { AnimeRecommendation(it, "") }
         showDiscussing -> discussing.orEmpty().map { AnimeRecommendation(it, "") }
         else -> recommendations.filterNot { it.release.id == featured?.release?.id }
     }
-    val useList = searched || listLayout
+    val useList = showSaved || searched || listLayout
     val gridState = rememberLazyGridState()
 
     fun returnToFeed() {
@@ -268,7 +318,11 @@ internal fun AnimeScreen() {
 
     BackHandler((showSaved || query.isNotBlank()) && selected == null && playback == null &&
         commenting == null && !showCollections) { returnToFeed() }
-    LaunchedEffect(showSaved, searched, order, showDiscussing, useList, searchCaption) { gridState.scrollToItem(0) }
+    val catalogFilter = listOf(showSaved, onlyUnwatched, searched, order, showDiscussing, useList, searchCaption)
+    LaunchedEffect(catalogFilter) {
+        if (tab.catalogFilter != null && tab.catalogFilter != catalogFilter) gridState.scrollToItem(0)
+        tab.catalogFilter = catalogFilter
+    }
     Column(Modifier.fillMaxSize()) {
         AnimeSearchToolbar(query, change = {
             query = it
@@ -280,7 +334,7 @@ internal fun AnimeScreen() {
             back = ::returnToFeed, openSaved = {
                 searchJob?.cancel()
                 showSaved = true
-            })
+            }, openCalendar = { showCalendar = true })
 
         if (inFeed) {
             Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp)) {
@@ -292,10 +346,10 @@ internal fun AnimeScreen() {
         }
 
         PullToRefreshBox(
-            isRefreshing = inFeed && (if (showDiscussing) discussingBusy else feedBusy),
+            isRefreshing = if (showSaved) savedRefreshing else inFeed && (if (showDiscussing) discussingBusy else feedBusy),
             onRefresh = {
                 when {
-                    showSaved -> Unit
+                    showSaved -> savedRefresh++
                     searched -> submitSearch(searchCaption, genreSearch)
                     showDiscussing -> discussingAttempt++
                     else -> refresh++
@@ -345,7 +399,7 @@ internal fun AnimeScreen() {
                             }
                             Text(heading, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (!searched && shown.isNotEmpty()) {
+                            if (!searched && !showSaved && shown.isNotEmpty()) {
                                 IconButton(onClick = {
                                     listLayout = !listLayout
                                     prefs.edit().putBoolean("catalogListLayout", listLayout).apply()
@@ -355,8 +409,12 @@ internal fun AnimeScreen() {
                                 }
                             }
                         }
+                        if (showSaved && saved.isNotEmpty()) {
+                            FilterChip(onlyUnwatched, { onlyUnwatched = !onlyUnwatched }, label = { Text("Непросмотренные") })
+                        }
                         when {
                             showSaved && saved.isEmpty() -> Text("Сохрани тайтл, чтобы вернуться к нему позже.", color = Muted)
+                            showSaved && shown.isEmpty() -> Text("В списке нет непросмотренных серий.", color = Muted)
                             searched && loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
                             searched -> status?.let { Text(it, color = Muted) }
                             showDiscussing && discussingFailed -> TextButton(onClick = { discussingAttempt++ }) {
@@ -382,7 +440,18 @@ internal fun AnimeScreen() {
                 }
                 items(shown, key = { it.release.id }) { item ->
                     val open = { selected = item.release }
-                    if (useList) AnimeCatalogCard(item, open) else AnimePosterCard(item, open)
+                    if (showSaved) {
+                        val release = item.release
+                        val count = savedUnwatched.getValue(release.id)
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            AnimeCatalogCard(item, open)
+                            if (count > 0) TextButton(onClick = {
+                                val previous = WatchProgress.decode(prefs.getString("progress_${release.id}", null))
+                                playbackOrigin = release
+                                playback = WatchRequest(release.id, release.title, previous, firstUnseen = true)
+                            }) { Text("Смотреть · непросмотрено $count") }
+                        }
+                    } else if (useList) AnimeCatalogCard(item, open) else AnimePosterCard(item, open)
                 }
             }
         }
@@ -418,6 +487,10 @@ internal fun AnimeScreen() {
             },
         )
     }
+    if (showCalendar) AnimeSchedule(saved, close = { showCalendar = false }) {
+        showCalendar = false
+        selected = it
+    }
     if (showCollections) AnimeCollections(collectionSource, close = { showCollections = false }) {
         showCollections = false
         selected = it
@@ -426,7 +499,12 @@ internal fun AnimeScreen() {
     playback?.let { request ->
         EpisodeBrowser(
             request.releaseId, request.title, request.resume, lastWatched?.takeIf { it.releaseId == request.releaseId }
-                ?: request.resume, request.autoStart,
+                ?: request.resume, request.autoStart, request.firstUnseen,
+            watchedIds = remember(request.releaseId, watchedRevision) { watched.ids(request.releaseId) },
+            markWatched = { episode, seen ->
+                watched.set(request.releaseId, episode, seen)
+                watchedRevision++
+            },
             save = { progress ->
                 if (progress != lastWatched) {
                     playback = playback?.copy(resume = progress)
@@ -581,16 +659,18 @@ private fun AnimeDetails(
 
 private data class WatchRequest(
     val releaseId: Long, val title: String, val resume: WatchProgress? = null, val autoStart: Boolean = true,
+    val firstUnseen: Boolean = false,
 )
 private val watchRequestSaver = Saver<WatchRequest?, String>(
     save = { request ->
         request?.let { JSONObject().put("id", it.releaseId).put("title", it.title)
-            .put("resume", it.resume?.encode()).put("autoStart", it.autoStart).toString() }
+            .put("resume", it.resume?.encode()).put("autoStart", it.autoStart).put("firstUnseen", it.firstUnseen).toString() }
     },
     restore = { raw ->
         val data = JSONObject(raw)
         WatchRequest(data.getLong("id"), data.getString("title"),
-            WatchProgress.decode(data.string("resume").ifBlank { null }), data.optBoolean("autoStart", true))
+            WatchProgress.decode(data.string("resume").ifBlank { null }), data.optBoolean("autoStart", true),
+            data.optBoolean("firstUnseen"))
     },
 )
 

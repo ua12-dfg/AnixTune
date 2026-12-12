@@ -24,7 +24,9 @@ import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface as JavaInterface
-import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.RejectedExecutionException
 
 internal enum class TunnelState { Stopped, Starting, Running, Stopping, Failed }
 
@@ -40,10 +42,10 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
         internal val state = mutableState.asStateFlow()
     }
 
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
     private var server: CommandServer? = null
     private var descriptor: ParcelFileDescriptor? = null
-    private var monitor: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var monitor: ConnectivityManager.NetworkCallback? = null
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     @Volatile private var stopping = false
     @Volatile private var coverage = VpnCoverage.Device
@@ -75,7 +77,9 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun startTunnel(commandId: Int) {
         try {
             initializeLibbox(this)
-            val config = android.util.AtomicFile(File(filesDir, CONFIG)).readFully().toString(Charsets.UTF_8)
+            val saved = android.util.AtomicFile(File(filesDir, CONFIG)).readFully().toString(Charsets.UTF_8)
+            val preferred = getSharedPreferences("vpn", 0).getString("preferredServer", null)
+            val config = vpnConfigWithPreferredServer(saved, preferred)
             Libbox.checkConfig(config)
             val engine = CommandServer(this, this)
             server = engine
@@ -195,30 +199,64 @@ class TunnelService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         unregisterMonitor()
         val callback = object : ConnectivityManager.NetworkCallback() {
+            private var activeNetwork: Network? = null
+            private var hasConnected = false
+            @Volatile private var interfaceRevision = 0
+
             override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                if (monitor !== this || stopping) return
                 val name = properties.interfaceName ?: return
                 val index = JavaInterface.getByName(name)?.index ?: return
+                val changed = activeNetwork != network
+                val reconnect = changed && hasConnected
+                activeNetwork = network
+                hasConnected = true
                 val metered = connectivity.getNetworkCapabilities(network)
                     ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
                 listener.updateDefaultInterface(name, index, metered, false)
                 setUnderlyingNetworks(arrayOf(network))
+                if (reconnect && getSharedPreferences("vpn", 0).getBoolean("reconnectOnNetworkChange", true)) {
+                    val revision = ++interfaceRevision
+                    try {
+                        worker.schedule({
+                            if (monitor === this && !stopping && revision == interfaceRevision &&
+                                mutableState.value == TunnelState.Running &&
+                                getSharedPreferences("vpn", 0).getBoolean("reconnectOnNetworkChange", true)
+                            ) server?.let {
+                                it.resetNetwork()
+                                android.util.Log.i("AnixTune", "VPN transport reset after network change")
+                            }
+                        }, 750, TimeUnit.MILLISECONDS)
+                    } catch (_: RejectedExecutionException) {
+                        // The service was closed while Android delivered this callback.
+                    }
+                }
             }
             override fun onLost(network: Network) {
+                if (monitor !== this || stopping || activeNetwork != network) return
+                activeNetwork = null
+                interfaceRevision++
                 listener.updateDefaultInterface("", -1, false, false)
                 setUnderlyingNetworks(null)
             }
         }
-        connectivity.requestNetwork(NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), callback)
         monitor = callback
+        try {
+            connectivity.requestNetwork(NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), callback)
+        } catch (failure: RuntimeException) {
+            monitor = null
+            throw failure
+        }
     }
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) = unregisterMonitor()
 
     private fun unregisterMonitor() {
-        monitor?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+        val active = monitor
         monitor = null
+        active?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {

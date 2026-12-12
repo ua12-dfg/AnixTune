@@ -45,10 +45,72 @@ class VpnProfilesTest {
     }
 
     @Test
-    fun explainsUnsupportedClashSubscription() {
+    fun explainsClashProfileWithExternalProvider() {
         val failure = assertThrows(VpnImportFailure::class.java) {
-            parseVpnProfile("proxies:\n  - name: Example", allowSubscription = true)
+            parseVpnProfile("proxy-providers:\n  remote: {type: http, url: 'https://example.com/nodes'}", allowSubscription = true)
         }
-        assertTrue(failure.message.orEmpty().contains("Clash YAML"))
+        assertTrue(failure.message.orEmpty().contains("отдельный список"))
+    }
+
+    @Test
+    fun countsConcreteServersInFullSingBoxProfileWithoutChangingRouting() {
+        val profile = """{
+            "inbounds":[{"type":"tun"}],"outbounds":[
+                {"type":"selector","tag":"select","outbounds":["Japan","Germany"]},
+                {"type":"vless","tag":"Japan","server":"one.example","server_port":443},
+                {"type":"hysteria2","tag":"Germany","server":"two.example","server_port":443},
+                {"type":"direct","tag":"direct"}
+            ],"route":{"final":"select"}
+        }"""
+        val result = parseVpnProfile(profile, true)
+        assertEquals(profile, result.json)
+        assertEquals(listOf("Japan", "Germany"), result.serverList.map(VpnServer::name))
+    }
+
+    @Test
+    fun importsNamedServersFromClashAndFromBase64EncodedClash() {
+        val yaml = """
+            mode: rule
+            proxies:
+              - {name: "Германия", type: trojan, server: one.example, port: 443, password: test}
+              - name: "Япония"
+                type: vless
+                server: two.example
+                port: 443
+                uuid: 'c4e44b6d-d9fd-4980-a8a8-07e61ddf6538'
+                tls: true
+                network: ws
+                ws-opts: {path: /music, headers: {Host: cdn.example}}
+              - {name: Unsupported, type: snell, server: three.example, port: 443}
+        """.trimIndent()
+        val parsed = parseVpnProfile(yaml, true)
+        assertEquals(parsed, parseVpnProfile(Base64.getEncoder().encodeToString(yaml.toByteArray()), true))
+        assertEquals(listOf("Германия", "Япония"), parsed.serverList.map(VpnServer::name))
+        assertEquals(1, parsed.skipped)
+        assertEquals("/music", JSONObject(parsed.json).getJSONArray("outbounds").getJSONObject(1)
+            .getJSONObject("transport").getString("path"))
+    }
+
+    @Test
+    fun retainsCompatibleServersWhenNativeValidationRejectsOne() {
+        val links = (1..4).joinToString("\n") { "trojan://test@server$it.example:443#server$it" }
+        val result = validateVpnProfile(parseVpnProfile(links, true)) { json ->
+            require("server2.example" !in json)
+        }
+        assertEquals(listOf("server1", "server3", "server4"), result.serverList.map(VpnServer::name))
+        assertEquals(1, result.skipped)
+    }
+
+    @Test
+    fun setsPreferredServerWithoutBreakingReferencesToAutomaticGroup() {
+        val links = "trojan://pass@one.example:443#One\ntrojan://pass@two.example:443#Two"
+        val auto = parseVpnProfile(links, true).json
+        val manual = JSONObject(vpnConfigWithPreferredServer(auto, "Two"))
+        val group = manual.getJSONArray("outbounds").getJSONObject(2)
+        assertEquals("selector", group.getString("type"))
+        assertEquals("Two", group.getString("default"))
+        assertEquals("fastest", manual.getJSONObject("route").getString("final"))
+        assertEquals("fastest", manual.getJSONObject("dns").getJSONArray("servers").getJSONObject(1).getString("detour"))
+        assertEquals(auto, vpnConfigWithPreferredServer(auto, "Removed"))
     }
 }

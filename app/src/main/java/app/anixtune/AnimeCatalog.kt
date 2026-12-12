@@ -25,7 +25,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun AnimeSearchToolbar(
     query: String, change: (String) -> Unit, saved: Boolean, loading: Boolean,
-    search: () -> Unit, back: () -> Unit, openSaved: () -> Unit,
+    search: () -> Unit, back: () -> Unit, openSaved: () -> Unit, openCalendar: () -> Unit,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val submit = { keyboard?.hide(); search() }
@@ -59,6 +59,7 @@ internal fun AnimeSearchToolbar(
             )
             IconButton(onClick = openSaved) { Icon(Icons.Rounded.BookmarkBorder, "Мой список") }
         }
+        IconButton(onClick = openCalendar) { Icon(Icons.Rounded.CalendarMonth, "Календарь серий") }
         DeveloperMenu()
     }
 }

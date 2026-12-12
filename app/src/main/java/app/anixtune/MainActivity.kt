@@ -5,7 +5,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.Canvas
@@ -38,7 +37,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import moe.rukamori.archivetune.innertube.NetworkGatekeeperControl
 import moe.rukamori.archivetune.innertube.YouTube
 
@@ -68,34 +66,28 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(transparent),
             navigationBarStyle = SystemBarStyle.dark(transparent),
         )
-        playback = LocalPlayer(applicationContext)
+        playback = MusicPlaybackService.playback(this)
         setContent { AnixTune(playback) }
     }
 
-    override fun onDestroy() {
-        playback.close()
-        super.onDestroy()
-    }
 }
 
 @Composable
 private fun AnixTune(playback: LocalPlayer) {
     var section by rememberSaveable { mutableStateOf(Section.Music) }
+    var showPlayer by rememberSaveable { mutableStateOf(false) }
     val sectionState = rememberSaveableStateHolder()
-    val accent by animateColorAsState(section.tone, label = "Акцент раздела")
-    LaunchedEffect(playback.playing) {
-        while (playback.playing) {
-            playback.refresh()
-            delay(300)
-        }
-    }
-    MaterialTheme(
-        colorScheme = darkColorScheme(
+    val music = remember { MusicTabState() }
+    val anime = remember { AnimeTabState() }
+    val accent = section.tone
+    val colors = remember(accent) {
+        darkColorScheme(
             primary = accent, onPrimary = Ink, background = Ink, onBackground = White,
             surface = Panel, onSurface = White, onSurfaceVariant = Muted,
             surfaceContainer = Panel, outline = Color(0xFF81768C),
-        ),
-    ) {
+        )
+    }
+    MaterialTheme(colorScheme = colors) {
         Surface(color = Ink, modifier = Modifier.fillMaxSize()) {
           Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
             Column(
@@ -117,14 +109,12 @@ private fun AnixTune(playback: LocalPlayer) {
                     Spacer(Modifier.weight(1f))
                     DeveloperMenu()
                 }
-                AnimatedContent(
-                    section, modifier = Modifier.weight(1f).fillMaxWidth(), label = "Раздел",
-                ) { active ->
-                    sectionState.SaveableStateProvider(active.name) {
-                        if (active == Section.Anime) {
-                            AnimeScreen()
-                        } else if (active == Section.Music) {
-                            MusicScreen(playback)
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    sectionState.SaveableStateProvider(section.name) {
+                        if (section == Section.Anime) {
+                            AnimeScreen(anime)
+                        } else if (section == Section.Music) {
+                            MusicScreen(playback, music) { showPlayer = true }
                         } else Column(
                             Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                                 .padding(start = 24.dp, end = 24.dp, top = 14.dp, bottom = 20.dp),
@@ -134,14 +124,17 @@ private fun AnixTune(playback: LocalPlayer) {
                         }
                     }
                 }
-                if (playback.ready) {
+                if (playback.ready || playback.resolving != null || playback.error != null) {
                     MiniPlayer(playback, Modifier.padding(horizontal = 24.dp)) {
-                        section = Section.Music
+                        showPlayer = true
                     }
                 }
                 Dock(section) { section = it }
             }
           }
+        }
+        if (showPlayer && playback.title.isNotBlank()) {
+            NowPlaying(playback) { showPlayer = false }
         }
     }
 }

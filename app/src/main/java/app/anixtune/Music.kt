@@ -9,9 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
@@ -25,16 +23,39 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import moe.rukamori.archivetune.innertube.YouTube
 import moe.rukamori.archivetune.innertube.models.SongItem
 import moe.rukamori.archivetune.innertube.pages.HomePage
-import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiFailureKind
+
+internal class MusicTabState {
+    val accountName = mutableStateOf<String?>(null)
+    val accountLoaded = mutableStateOf(false)
+    val homeChips = mutableStateOf(emptyList<HomePage.Chip>())
+    val selectedChip = mutableStateOf<HomePage.Chip?>(null)
+    val personalShelves = mutableStateOf(emptyList<MusicShelf>())
+    val cloudPlaylists = mutableStateOf<List<MusicCollection>?>(null)
+    val searched = mutableStateOf(false)
+    val tracks = mutableStateOf(emptyList<SongItem>())
+    val onlineError = mutableStateOf<String?>(null)
+    val shelves = mutableStateOf(emptyList<MusicShelf>())
+    val recent = mutableStateOf(emptyList<RecentAudio>())
+    val played = mutableStateOf(emptyList<SongItem>())
+    val refresh = mutableIntStateOf(0)
+    val feedFailed = mutableStateOf(false)
+    val playlistError = mutableStateOf(false)
+    val personalizedError = mutableStateOf(false)
+    var libraryLoaded = false
+    var historyRevision = -1
+    var homeRequest: Pair<Int, Boolean>? = null
+    var personalRequest: Triple<String?, HomePage.Chip?, Pair<Int, Boolean>>? = null
+    var playlistRequest: Triple<String, Int, Boolean>? = null
+}
 
 @Composable
 internal fun MiniPlayer(player: LocalPlayer, modifier: Modifier = Modifier, open: () -> Unit) {
@@ -50,16 +71,18 @@ internal fun MiniPlayer(player: LocalPlayer, modifier: Modifier = Modifier, open
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Rounded.GraphicEq, null, tint = Lime)
+                    CatalogArtwork(player.song?.thumbnail.orEmpty(), Icons.Rounded.MusicNote, Lime, Modifier.size(42.dp))
                     Column {
                         Text(player.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.titleSmall)
-                        Text(if (player.playing) "Воспроизводится" else "На паузе",
+                        Text(player.source.ifBlank { if (player.playing) "Воспроизводится" else "На паузе" },
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
                             color = Muted, style = MaterialTheme.typography.bodySmall)
                     }
                 }
                 FilledIconButton(
-                    onClick = player::toggle,
+                    onClick = if (player.error != null) open else player::toggle,
+                    enabled = player.ready || player.error != null,
                     colors = IconButtonDefaults.filledIconButtonColors(containerColor = Lime, contentColor = Ink),
                 ) {
                     Icon(if (player.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -79,42 +102,55 @@ internal fun MiniPlayer(player: LocalPlayer, modifier: Modifier = Modifier, open
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MusicScreen(player: LocalPlayer) {
+internal fun MusicScreen(player: LocalPlayer, tab: MusicTabState, openPlayer: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val queueMessage = remember { SnackbarHostState() }
     val library = remember(context) { MusicLibrary(context) }
     val account = remember(context) { MusicAccount(context) }
-    var accountName by remember(account) { mutableStateOf(account.restore()) }
+    var accountName by tab.accountName
+    val accountLoaded by tab.accountLoaded
     var showAccount by remember { mutableStateOf(false) }
     var showLogin by remember { mutableStateOf(false) }
-    var homeChips by remember { mutableStateOf(emptyList<HomePage.Chip>()) }
-    var selectedChip by remember { mutableStateOf<HomePage.Chip?>(null) }
-    var personalShelves by remember { mutableStateOf(emptyList<MusicShelf>()) }
-    var personalizedError by remember { mutableStateOf(false) }
-    var cloudPlaylists by remember { mutableStateOf<List<MusicCollection>?>(null) }
-    var playlistError by remember { mutableStateOf(false) }
+    var homeChips by tab.homeChips
+    var selectedChip by tab.selectedChip
+    var personalShelves by tab.personalShelves
+    var personalizedError by tab.personalizedError
+    var cloudPlaylists by tab.cloudPlaylists
+    var playlistError by tab.playlistError
     var query by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
-    var searched by remember { mutableStateOf(false) }
-    var tracks by remember { mutableStateOf(emptyList<SongItem>()) }
+    var searched by tab.searched
+    var tracks by tab.tracks
     var loading by remember { mutableStateOf(false) }
-    var resolving by remember { mutableStateOf<String?>(null) }
-    var onlineError by remember { mutableStateOf<String?>(null) }
-    var failedSong by remember { mutableStateOf<SongItem?>(null) }
-    var streamRequest by remember { mutableStateOf<Job?>(null) }
-    var shelves by remember { mutableStateOf(library.shelves()) }
-    var recent by remember { mutableStateOf(library.recent()) }
-    var liked by remember { mutableStateOf(library.likedSongs()) }
-    val played = remember(player.historyRevision) { library.playedSongs() }
+    val resolving = player.resolving
+    var onlineError by tab.onlineError
+    var shelves by tab.shelves
+    var recent by tab.recent
+    val liked = player.liked
+    var played by tab.played
     var showLibrary by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var showSearch by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var collection by remember { mutableStateOf<MusicCollection?>(null) }
     var collectionTracks by remember { mutableStateOf<List<SongItem>?>(null) }
     var collectionError by remember { mutableStateOf(false) }
     var feedBusy by remember { mutableStateOf(false) }
-    var feedFailed by remember { mutableStateOf(false) }
-    var refresh by remember { mutableIntStateOf(0) }
+    var feedFailed by tab.feedFailed
+    var refresh by tab.refresh
     val tunnel by TunnelService.state.collectAsState()
     val vpnActive = tunnel == TunnelState.Running
+    LaunchedEffect(account) {
+        if (!accountLoaded) {
+            accountName = withContext(Dispatchers.IO) { account.restore() }
+            tab.accountLoaded.value = true
+        }
+    }
+    LaunchedEffect(player.historyRevision) {
+        val revision = player.historyRevision
+        if (tab.historyRevision != revision) {
+            played = withContext(Dispatchers.IO) { library.playedSongs() }
+            tab.historyRevision = revision
+        }
+    }
     LaunchedEffect(collection) {
         val selected = collection ?: return@LaunchedEffect
         collectionTracks = null
@@ -129,7 +165,6 @@ internal fun MusicScreen(player: LocalPlayer) {
     }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            streamRequest?.cancel()
             val name = player.open(uri)
             try {
                 context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -141,7 +176,18 @@ internal fun MusicScreen(player: LocalPlayer) {
     }
 
     LaunchedEffect(refresh, vpnActive) {
-        if (refresh == 0 && shelves.any { !it.publicChart } && library.isFresh()) return@LaunchedEffect
+        val request = refresh to vpnActive
+        if (!tab.libraryLoaded) {
+            val (cached, files) = withContext(Dispatchers.IO) { library.shelves() to library.recent() }
+            shelves = cached
+            recent = files
+            tab.libraryLoaded = true
+        }
+        if (tab.homeRequest == request) return@LaunchedEffect
+        if (tab.homeRequest == null && refresh == 0 && shelves.any { !it.publicChart } && library.isFresh()) {
+            tab.homeRequest = request
+            return@LaunchedEffect
+        }
         feedBusy = true
         feedFailed = false
         try {
@@ -153,7 +199,7 @@ internal fun MusicScreen(player: LocalPlayer) {
                             val chart = loadPublicYouTubeChart()
                             if (chart != null && shelves.none { !it.publicChart }) {
                                 shelves = listOf(chart)
-                                library.saveShelves(shelves)
+                                withContext(Dispatchers.IO) { library.saveShelves(listOf(chart)) }
                             }
                         } catch (failure: CancellationException) {
                             throw failure
@@ -173,20 +219,23 @@ internal fun MusicScreen(player: LocalPlayer) {
                     emptyList()
                 }
                 if (loaded.isNotEmpty()) {
-                    backup.cancel()
+                    backup.cancelAndJoin()
                     shelves = loaded
-                    library.saveShelves(loaded)
+                    withContext(Dispatchers.IO) { library.saveShelves(loaded) }
                 } else {
                     backup.join()
                     feedFailed = shelves.isEmpty()
                 }
             }
+            tab.homeRequest = request
         } finally {
             feedBusy = false
         }
     }
 
     LaunchedEffect(accountName, selectedChip, refresh, vpnActive) {
+        val request = Triple(accountName, selectedChip, refresh to vpnActive)
+        if (tab.personalRequest == request) return@LaunchedEffect
         personalShelves = emptyList()
         personalizedError = false
         if (accountName == null && selectedChip == null) return@LaunchedEffect
@@ -201,6 +250,7 @@ internal fun MusicScreen(player: LocalPlayer) {
                 personalShelves = page.shelves()
                 personalizedError = personalShelves.isEmpty()
             }
+            tab.personalRequest = request
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
@@ -209,10 +259,13 @@ internal fun MusicScreen(player: LocalPlayer) {
     }
 
     LaunchedEffect(accountName, refresh, vpnActive) {
-        if (accountName == null) return@LaunchedEffect
+        val activeAccount = accountName ?: return@LaunchedEffect
+        val request = Triple(activeAccount, refresh, vpnActive)
+        if (tab.playlistRequest == request) return@LaunchedEffect
         playlistError = false
         try {
             cloudPlaylists = loadAccountPlaylists()
+            tab.playlistRequest = request
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
@@ -248,42 +301,37 @@ internal fun MusicScreen(player: LocalPlayer) {
     }
 
     fun play(song: SongItem) {
-        if (resolving != null) return
-        resolving = song.id
         onlineError = null
-        failedSong = null
-        streamRequest = scope.launch {
-            try {
-                val started = withTimeoutOrNull(48_000) {
-                    player.candidateStreams(song.id).firstOrNull { stream -> player.tryStream(song, stream) } != null
-                } ?: false
-                if (!started) {
-                    failedSong = song
-                    onlineError = "Не удалось запустить аудио YouTube Music."
-                }
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (failure: Exception) {
-                failedSong = song
-                onlineError = when ((failure as? MusicStreamFailure)?.reason) {
-                    YoutubeiFailureKind.NETWORK, YoutubeiFailureKind.TIMEOUT -> "Не удалось подключиться к серверу аудио YouTube Music."
-                    YoutubeiFailureKind.LOGIN_REQUIRED -> "YouTube Music запросил вход для этого трека."
-                    YoutubeiFailureKind.NO_FORMAT, YoutubeiFailureKind.UNAVAILABLE ->
-                        "YouTube Music не предоставил аудиодорожку для этого трека."
-                    else -> "Не удалось запустить аудио YouTube Music."
-                }
-            } finally {
-                resolving = null
-            }
+        val queue = when {
+            searched -> tracks
+            showLibrary -> (if (liked.any { it.id == song.id }) liked else played)
+            else -> personalShelves.flatMap { it.songs } + shelves.flatMap { it.songs }
+        }
+        player.play(song, queue)
+    }
+
+    fun like(song: SongItem) { player.toggleLiked(song) }
+
+    fun playNext(song: SongItem) {
+        if (player.song?.id == song.id) return
+        val idle = player.title.isBlank()
+        player.playNext(song)
+        scope.launch {
+            queueMessage.currentSnackbarData?.dismiss()
+            queueMessage.showSnackbar(if (idle) "Запускаем трек" else "Следующим · ${song.title}")
         }
     }
 
-    fun like(song: SongItem) { liked = library.toggleLiked(song) }
-
+    Box(Modifier.fillMaxSize()) {
     PullToRefreshBox(isRefreshing = feedBusy, onRefresh = { refresh++ }, modifier = Modifier.fillMaxSize()
         .background(Brush.verticalGradient(0f to Lime.copy(alpha = .08f), .6f to Ink))) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+    item("controls") {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Surface(shape = RoundedCornerShape(15.dp), color = Lime, contentColor = Ink, modifier = Modifier.size(36.dp)) {
             Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.GraphicEq, null) }
@@ -306,7 +354,7 @@ internal fun MusicScreen(player: LocalPlayer) {
         }) {
             Icon(if (showLibrary) Icons.Rounded.Home else Icons.Rounded.LibraryMusic, if (showLibrary) "Главная" else "Медиатека")
         }
-        IconButton(onClick = { if (accountName == null) showLogin = true else showAccount = true }) {
+        IconButton(enabled = accountLoaded, onClick = { if (accountName == null) showLogin = true else showAccount = true }) {
             Icon(Icons.Rounded.AccountCircle, if (accountName == null) "Войти в Google" else "Аккаунт YouTube Music")
         }
         DeveloperMenu()
@@ -325,42 +373,23 @@ internal fun MusicScreen(player: LocalPlayer) {
             onlineError = null
         }) { Text("К подборкам") }
     }
-    player.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-    if (player.duration > 0) {
-        DetailRow(
-            player.title,
-            listOf(player.source, "${trackTime(player.position)} / ${trackTime(player.duration)}")
-                .filter(String::isNotBlank).joinToString(" · "),
-            Icons.Rounded.Headphones, Lime,
-            trailing = {
-                FilledIconButton(onClick = player::toggle) {
-                    Icon(
-                        if (player.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        if (player.playing) "Пауза" else "Воспроизвести",
-                    )
-                }
-            },
-        )
-        Slider(
-            value = player.position.coerceAtMost(player.duration).toFloat(),
-            onValueChange = { player.seek(it.toInt()) },
-            valueRange = 0f..player.duration.toFloat(),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-        )
+    player.error?.let {
+        DetailRow("Ошибка воспроизведения", it, Icons.Rounded.ErrorOutline, Peach, onClick = openPlayer)
     }
     if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
     onlineError?.let { Text(it, color = Muted) }
-    (failedSong ?: player.failedStream)?.let { song ->
-        TextButton(onClick = { play(song) }, enabled = resolving == null) { Text("Повторить трек") }
+    }
     }
     if (searched) {
-        for (song in tracks) {
-            LibrarySongRow(song, resolving, liked.any { it.id == song.id }, ::play, ::like)
+        items(tracks, key = { "search-${it.id}" }) { song ->
+            LibrarySongRow(song, resolving, liked.any { it.id == song.id }, ::play, ::like, ::playNext)
         }
     } else if (showLibrary) {
+        item("library-header") {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         if (accountName == null) {
             DetailRow("Войти в Google", "Плейлисты из YouTube Music", Icons.Rounded.AccountCircle, Lime,
-                onClick = { showLogin = true })
+                onClick = if (accountLoaded) ({ showLogin = true }) else null)
         } else {
             Text("Плейлисты YouTube Music", style = MaterialTheme.typography.titleLarge)
             when {
@@ -373,22 +402,34 @@ internal fun MusicScreen(player: LocalPlayer) {
         }
         Text("Понравившиеся треки", style = MaterialTheme.typography.titleLarge)
         if (liked.isEmpty()) Text("Здесь появятся треки, отмеченные сердечком.", color = Muted)
-        for (song in liked) LibrarySongRow(song, resolving, true, ::play, ::like)
-        if (played.isNotEmpty()) {
-            Text("Недавно слушали", style = MaterialTheme.typography.titleLarge)
-            for (song in played.take(8)) LibrarySongRow(song, resolving, liked.any { it.id == song.id }, ::play, ::like)
         }
+        }
+        items(liked, key = { "liked-${it.id}" }) { song ->
+            LibrarySongRow(song, resolving, true, ::play, ::like, ::playNext)
+        }
+        if (played.isNotEmpty()) {
+            item("history-header") { Text("Недавно слушали", style = MaterialTheme.typography.titleLarge) }
+            items(played.take(8), key = { "played-${it.id}" }) { song ->
+                LibrarySongRow(song, resolving, liked.any { it.id == song.id }, ::play, ::like, ::playNext)
+            }
+        }
+        item("local-files") {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("С устройства", style = MaterialTheme.typography.titleLarge)
         DetailRow("Выбрать аудио", "Открыть файл", Icons.Rounded.LibraryMusic, Lime,
             trailing = { Icon(Icons.Rounded.Add, null) }, onClick = { pick.launch(arrayOf("audio/*")) })
         recent.forEach { audio ->
             DetailRow(audio.name, "", Icons.Rounded.History, Lime, onClick = {
-                streamRequest?.cancel()
                 player.open(audio.uri)
                 recent = library.addRecent(audio)
             })
         }
+        }
+        }
     } else {
+        val visibleShelves = personalShelves.ifEmpty { if (selectedChip == null) shelves else emptyList() }
+        item("home-controls") {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         if (homeChips.isNotEmpty()) LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(homeChips) { chip ->
                 FilterChip(selected = selectedChip == chip, onClick = {
@@ -396,7 +437,6 @@ internal fun MusicScreen(player: LocalPlayer) {
                 }, label = { Text(chip.title) })
             }
         }
-        val visibleShelves = personalShelves.ifEmpty { if (selectedChip == null) shelves else emptyList() }
         val quickPicks = (personalShelves.flatMap { it.songs } + played + visibleShelves.flatMap { it.songs } + liked)
             .distinctBy { it.id }.take(12)
         if (quickPicks.isNotEmpty() && selectedChip == null) {
@@ -404,10 +444,11 @@ internal fun MusicScreen(player: LocalPlayer) {
             if (personalShelves.isEmpty() && played.isEmpty() && shelves.isNotEmpty() && shelves.all { it.publicChart }) {
                 Text(shelves.first().title, color = Muted, style = MaterialTheme.typography.bodySmall)
             }
-            MusicQuickPicks(quickPicks, resolving, liked.map { it.id }.toSet(), ::play, ::like)
+            MusicQuickPicks(quickPicks, resolving, liked.map { it.id }.toSet(), { player.play(it, quickPicks) }, ::like)
         }
         if (selectedChip == null) {
-            if (liked.isNotEmpty()) MusicShelfRow(MusicShelf("Быстрый доступ", liked.take(8)), resolving, ::play) {}
+            if (liked.isNotEmpty()) MusicShelfRow(MusicShelf("Быстрый доступ", liked.take(8)), resolving,
+                { player.play(it, liked) }) {}
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AssistChip(onClick = { pick.launch(arrayOf("audio/*")) }, label = { Text("С устройства") },
                     leadingIcon = { Icon(Icons.Rounded.FolderOpen, null) })
@@ -421,11 +462,12 @@ internal fun MusicScreen(player: LocalPlayer) {
         }
         if (feedBusy && shelves.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (played.isNotEmpty() && selectedChip == null) {
-            MusicShelfRow(MusicShelf("Продолжить слушать", played.take(8)), resolving, ::play) {}
+            MusicShelfRow(MusicShelf("Продолжить слушать", played.take(8)), resolving, { player.play(it, played) }) {}
         }
         val favorites = liked.filter { song -> played.take(5).none { it.id == song.id } }
         if (favorites.isNotEmpty() && selectedChip == null) {
-            MusicShelfRow(MusicShelf("Забытое избранное", favorites.take(12)), resolving, ::play) {}
+            MusicShelfRow(MusicShelf("Забытое избранное", favorites.take(12)), resolving,
+                { player.play(it, favorites) }) {}
         }
         if (accountName != null && personalShelves.isNotEmpty()) {
             Text("Для тебя в YouTube Music", style = MaterialTheme.typography.headlineSmall)
@@ -433,8 +475,12 @@ internal fun MusicScreen(player: LocalPlayer) {
         if (personalizedError) TextButton(onClick = { refresh++ }) {
             Text("Загрузить рекомендации ещё раз")
         }
-        visibleShelves.filterNot { it.publicChart }.forEach { MusicShelfRow(it, resolving, ::play) { collection = it } }
-        if (feedFailed) Text("Подборки сейчас недоступны.", color = Muted)
+        }
+        }
+        items(visibleShelves.filterNot { it.publicChart }) { shelf ->
+            MusicShelfRow(shelf, resolving, { player.play(it, shelf.songs) }) { collection = it }
+        }
+        if (feedFailed) item("feed-error") { Text("Подборки сейчас недоступны.", color = Muted) }
     }
     }
     }
@@ -450,6 +496,8 @@ internal fun MusicScreen(player: LocalPlayer) {
         text = { Text("Аккаунт YouTube Music") },
         confirmButton = { TextButton(onClick = {
             account.disconnect()
+            tab.personalRequest = null
+            tab.playlistRequest = null
             accountName = null
             cloudPlaylists = null
             collection = null
@@ -473,17 +521,20 @@ internal fun MusicScreen(player: LocalPlayer) {
                 }
                 items(collectionTracks.orEmpty(), key = { it.id }) { song ->
                     LibrarySongRow(song, resolving, liked.any { it.id == song.id }, {
+                        player.play(it, collectionTracks.orEmpty())
                         collection = null
-                        play(it)
-                    }, ::like)
+                    }, ::like, ::playNext)
                 }
             }
         }
     }
+    SnackbarHost(queueMessage, Modifier.align(Alignment.BottomCenter))
+    }
 }
 
 @Composable
-private fun LibrarySongRow(song: SongItem, resolving: String?, liked: Boolean, play: (SongItem) -> Unit, like: (SongItem) -> Unit) {
+private fun LibrarySongRow(song: SongItem, resolving: String?, liked: Boolean, play: (SongItem) -> Unit,
+    like: (SongItem) -> Unit, next: (SongItem) -> Unit) {
     Surface(Modifier.fillMaxWidth(), color = Panel, shape = RoundedCornerShape(18.dp)) {
         Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(
@@ -503,6 +554,9 @@ private fun LibrarySongRow(song: SongItem, resolving: String?, liked: Boolean, p
             IconButton(onClick = { like(song) }) {
                 Icon(if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                     if (liked) "Убрать из понравившихся" else "В понравившиеся", tint = if (liked) Lime else Muted)
+            }
+            IconButton(onClick = { next(song) }) {
+                Icon(Icons.Rounded.PlaylistPlay, "Играть следующим", tint = Muted)
             }
         }
     }

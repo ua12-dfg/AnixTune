@@ -36,6 +36,7 @@ internal fun kodikDocument(url: String, startPositionMs: Int): String {
             }
             if (message.key === 'kodik_player_video_ended') {
               resume = 0;
+              window.anixtuneKodikEnded = true;
               window.anixtuneKodikPosition = 0;
             } else if (message.key === 'kodik_player_time_update') {
               const seconds = message.value;
@@ -44,6 +45,7 @@ internal fun kodikDocument(url: String, startPositionMs: Int): String {
                 if (!seekingUntil || (Math.abs(seconds - resume) > 5 && Date.now() < seekingUntil)) return;
                 resume = 0;
               }
+              if (seconds > 0) window.anixtuneKodikEnded = false;
               window.anixtuneKodikPosition = Math.round(seconds * 1000);
             }
           });

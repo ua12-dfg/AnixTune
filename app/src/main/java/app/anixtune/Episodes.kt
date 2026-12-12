@@ -79,7 +79,8 @@ private suspend fun loadEpisodeOptions(path: String, group: String): List<Episod
 @Composable
 internal fun EpisodeBrowser(
     releaseId: Long, title: String, resume: WatchProgress?, lastWatched: WatchProgress?,
-    openAtResume: Boolean, save: (WatchProgress) -> Unit, close: () -> Unit,
+    openAtResume: Boolean, openFirstUnseen: Boolean, watchedIds: Set<Long>,
+    markWatched: (Long, Boolean) -> Unit, save: (WatchProgress) -> Unit, close: () -> Unit,
 ) {
     val initial = remember { resume }
     var voice by remember { mutableStateOf<EpisodeOption?>(null) }
@@ -87,6 +88,7 @@ internal fun EpisodeBrowser(
     var preferredPlayer by remember { mutableStateOf(initial?.sourceName) }
     var episode by remember { mutableStateOf<EpisodeOption?>(null) }
     var pending by remember { mutableStateOf(initial.takeIf { openAtResume }) }
+    var pendingUnseen by remember { mutableStateOf(openFirstUnseen) }
     var opened by remember { mutableStateOf<WatchProgress?>(null) }
     var voices by remember { mutableStateOf<List<EpisodeOption>?>(null) }
     var sources by remember { mutableStateOf<List<EpisodeOption>?>(null) }
@@ -189,7 +191,13 @@ internal fun EpisodeBrowser(
         try {
             val options = loadEpisodeOptions("/episode/$releaseId/${dubbing.id}/${player.id}", "episodes")
             episodes = options
-            pending?.let { previous ->
+            if (pendingUnseen) {
+                pendingUnseen = false
+                pending = null
+                val next = firstUnwatched(options, watchedIds)
+                if (next != null) openEpisode(next, dubbing, player)
+                else notice = "В этой озвучке и плеере нет непросмотренных серий."
+            } else pending?.let { previous ->
                 pending = null
                 val match = options.firstOrNull { it.id == previous.episodeId }
                 if (match != null) openEpisode(match, dubbing, player)
@@ -244,6 +252,7 @@ internal fun EpisodeBrowser(
                                 expanded = expanded, toggleExpanded = { expanded = !expanded },
                                 modifier = if (expanded) Modifier.weight(1f) else Modifier,
                                 setFullscreen = { fullscreen = it },
+                                onEnded = { markWatched(activeEpisode.id, true) },
                                 savePosition = { positionMs ->
                                     if (latestProgress?.sameEpisode(progress) == true) {
                                         save(progress.copy(positionMs = positionMs))
@@ -259,6 +268,12 @@ internal fun EpisodeBrowser(
                                 Button(onClick = { openEpisode(next, activeVoice, activeSource) }, modifier = Modifier.weight(1f)) {
                                     Text("Следующая")
                                 }
+                            }
+                        }
+                        if (!expanded) {
+                            val seen = activeEpisode.id in watchedIds
+                            TextButton(onClick = { markWatched(activeEpisode.id, !seen) }) {
+                                Text(if (seen) "Отметить непросмотренной" else "Отметить просмотренной")
                             }
                         }
                     }
@@ -337,7 +352,7 @@ private fun EpisodePlayer(
     url: String, iframe: Boolean, startPositionMs: Int, changeSource: () -> Unit,
     expanded: Boolean, toggleExpanded: () -> Unit,
     modifier: Modifier,
-    setFullscreen: (EmbeddedFullscreen?) -> Unit, savePosition: (Int) -> Unit,
+    setFullscreen: (EmbeddedFullscreen?) -> Unit, savePosition: (Int) -> Unit, onEnded: () -> Unit,
 ) {
     val context = LocalContext.current
     val uri = Uri.parse(url)
@@ -372,6 +387,7 @@ private fun EpisodePlayer(
                     useWeb -> {
                         EmbeddedEpisodePlayer(url, iframe || kodik, startPositionMs,
                             savePosition = { failed = false; updatePosition(it) },
+                            onEnded = onEnded,
                             setFullscreen = setFullscreen, onError = { failed = true },
                             modifier = if (expanded) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth().episodeFrame())
                         if (!expanded) IconButton(onClick = toggleExpanded, modifier = Modifier.align(Alignment.End)) {
@@ -379,7 +395,7 @@ private fun EpisodePlayer(
                         }
                     }
                     !available.isNullOrEmpty() -> NativeEpisodePlayer(available, startPositionMs, updatePosition,
-                        expanded, toggleExpanded) { failed = true }
+                        expanded, toggleExpanded, onEnded) { failed = true }
                     else -> Box(Modifier.fillMaxWidth().episodeFrame(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(Modifier.size(33.dp))
                     }
@@ -410,7 +426,7 @@ private fun EpisodePlayer(
 @Composable
 private fun NativeEpisodePlayer(
     streams: List<String>, startPositionMs: Int, savePosition: (Int) -> Unit,
-    expanded: Boolean, toggleExpanded: () -> Unit, onError: () -> Unit,
+    expanded: Boolean, toggleExpanded: () -> Unit, onEnded: () -> Unit, onError: () -> Unit,
 ) {
     val context = LocalContext.current
     val player = remember(context, streams) {
@@ -420,6 +436,7 @@ private fun NativeEpisodePlayer(
     }
     val updatePosition by rememberUpdatedState(savePosition)
     val failure by rememberUpdatedState(onError)
+    val finished by rememberUpdatedState(onEnded)
     var lastPosition by remember(player) { mutableIntStateOf(startPositionMs) }
     var currentQuality by remember(player) { mutableIntStateOf(0) }
     var position by remember(player) { mutableIntStateOf(startPositionMs) }
@@ -449,6 +466,7 @@ private fun NativeEpisodePlayer(
                 if (playbackState == Player.STATE_ENDED) {
                     lastPosition = 0
                     updatePosition(0)
+                    finished()
                 }
             }
 
@@ -513,13 +531,14 @@ private fun NativeEpisodePlayer(
 @Composable
 private fun EmbeddedEpisodePlayer(
     url: String, iframe: Boolean, startPositionMs: Int, savePosition: (Int) -> Unit,
-    setFullscreen: (EmbeddedFullscreen?) -> Unit, onError: () -> Unit,
+    setFullscreen: (EmbeddedFullscreen?) -> Unit, onError: () -> Unit, onEnded: () -> Unit,
     modifier: Modifier,
 ) {
     val uri = Uri.parse(url)
     val kodik = remember(url) { kodikOrigin(url) != null }
     val updatePosition by rememberUpdatedState(savePosition)
     val failure by rememberUpdatedState(onError)
+    val finished by rememberUpdatedState(onEnded)
     val updateFullscreen by rememberUpdatedState(setFullscreen)
     var webView by remember { mutableStateOf<WebView?>(null) }
     var loaded by remember { mutableStateOf(false) }
@@ -528,12 +547,21 @@ private fun EmbeddedEpisodePlayer(
         val activeView = webView ?: return@LaunchedEffect
         if (!loaded || (iframe && !kodik)) return@LaunchedEffect
         var restore = startPositionMs
+        var ended = false
         while (true) {
             val position = if (kodik) activeView.readPosition("window.anixtuneKodikPosition")
                 else activeView.videoPosition(restore)
             if (position != null) {
                 if (kodik || restore == 0) updatePosition(position)
                 restore = 0
+                if (!ended && position == 0) {
+                    val script = if (kodik) "window.anixtuneKodikEnded === true ? 1 : 0"
+                        else "document.querySelector('video')?.ended ? 1 : 0"
+                    if (activeView.readPosition(script) == 1) {
+                        ended = true
+                        finished()
+                    }
+                } else if (position > 0) ended = false
             }
             delay(1_000)
         }
